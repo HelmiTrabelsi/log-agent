@@ -155,7 +155,11 @@ jobs:
             --disallowedTools "WebFetch,WebSearch" \
             --output-format json > ../claude.json || status=$?
           # The outcome (or the error: authentication, credit, model name…), and its cost
-          jq -r '"turns: \(.num_turns // "?"), cost: \(.total_cost_usd // "?") USD, error: \(.is_error // false)", (.result // empty)' ../claude.json 2>/dev/null | tail -25 || cat ../claude.json
+          jq -r '"turns: \(.num_turns // "?"), cost: \(.total_cost_usd // "?") USD, error: \(.is_error // false)", (.result // empty)' ../claude.json 2>/dev/null | tail -25 || true
+          # On an error, everything Claude Code said (it holds no credentials)
+          if [ "$status" != 0 ] || jq -e '.is_error' ../claude.json >/dev/null 2>&1; then
+            jq 'del(.session_id)' ../claude.json 2>/dev/null || cat ../claude.json
+          fi
           exit "$status"
 
       # The workflow, not the model, decides what leaves the runner
