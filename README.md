@@ -49,19 +49,86 @@ weekly / manual ─► collect: Loki errors, grouped, minus those with an open P
    Details_ page.
 3. **This repo's settings** → Secrets and variables → Actions:
 
-   | Kind     | Name                 | Value                                    |
-   | -------- | -------------------- | ---------------------------------------- |
-   | Secret   | `APP_PRIVATE_KEY`    | the .pem content                         |
-   | Secret   | `ANTHROPIC_API_KEY`  | an Anthropic API key                     |
-   | Secret   | `GRAFANA_READ_TOKEN` | the `logs:read` token                    |
-   | Variable | `APP_ID`             | the App's id                             |
-   | Variable | `LOKI_URL`           | e.g. `https://logs-prod-XXX.grafana.net` |
-   | Variable | `LOKI_USER`          | the Loki instance id (a number)          |
-   | Variable | `CLAUDE_MODEL`       | optional, default `claude-opus-5-5`      |
+   | Kind     | Name                      | Value                                                                                  |
+   | -------- | ------------------------- | -------------------------------------------------------------------------------------- |
+   | Secret   | `APP_PRIVATE_KEY`         | the .pem content                                                                       |
+   | Secret   | `CLAUDE_CODE_OAUTH_TOKEN` | a Claude subscription token (`claude setup-token`); or `ANTHROPIC_API_KEY`, an API key |
+   | Secret   | `GRAFANA_READ_TOKEN`      | the `logs:read` token                                                                  |
+   | Variable | `APP_ID`                  | the App's id                                                                           |
+   | Variable | `LOKI_URL`                | e.g. `https://logs-prod-XXX.grafana.net`                                               |
+   | Variable | `LOKI_USER`               | the Loki instance id (a number)                                                        |
+   | Variable | `CLAUDE_MODEL`            | optional, default `claude-opus-5-5`                                                    |
 
-4. **Target repo:** a branch ruleset on `main` requiring a pull request review.
-5. **Try it:** Actions → _Investigate_ → _Run workflow_ (e.g. `window_hours: 24`,
-   `max_findings: 1`).
+   Without either Claude credential, the agent is skipped and every new finding becomes an issue
+   with the raw finding (no model, no cost).
+
+4. **Target repo:** a branch ruleset on `main` requiring a pull request review (enforced on private
+   repos with GitHub Pro).
+5. **Try it:** see [Run](#run).
+
+### The Claude token
+
+`claude setup-token` prints a long token (`sk-ant-oat…`) that terminals wrap across lines; a
+copy with a line break, or a partial one, is refused with `401 Invalid bearer token`. Check it
+and store it from the same terminal:
+
+```bash
+read -rs -p "Token: " TOK; TOK=$(printf '%s' "$TOK" | tr -d '[:space:]'); echo "${TOK:0:12}… (${#TOK} chars)"
+T=$(mktemp -d) && HOME=$T CLAUDE_CODE_OAUTH_TOKEN="$TOK" claude -p "reply with just: ok"; rm -rf $T
+printf '%s' "$TOK" | gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo HelmiTrabelsi/poap-agent && unset TOK
+```
+
+With a subscription token nothing is billed per run: runs use the subscription's usage limits,
+shared with your own Claude Code sessions. The `cost` a run prints is Claude Code's estimate at API
+prices.
+
+## Run
+
+**Weekly**, on Mondays at 06:23 UTC, over the errors of the past week (168 hours).
+
+**By hand**, any time:
+
+```bash
+gh workflow run investigate.yml --repo HelmiTrabelsi/poap-agent                       # the past week
+gh workflow run investigate.yml --repo HelmiTrabelsi/poap-agent -f window_hours=72 -f max_findings=2
+gh run watch --repo HelmiTrabelsi/poap-agent                                          # follow it
+```
+
+Or in the browser: Actions → _Investigate_ → _Run workflow_.
+
+| Input          | Default | Meaning                                        |
+| -------------- | ------- | ---------------------------------------------- |
+| `window_hours` | `168`   | look at errors from the last N hours           |
+| `max_findings` | `3`     | investigate at most N findings (most frequent) |
+
+What a run does:
+
+1. **collect findings** prints the findings (JSON) and how many are new. Zero new: the run ends
+   there, with no model call.
+2. **fix &lt;fingerprint&gt;**, one job per new finding: Claude Code investigates (its last lines
+   show the turns, the estimated cost and its summary), then the workflow opens a **pull request**
+   (a code fix with its test) or an **issue** (not a code bug, or a change it may not make) on
+   `HelmiTrabelsi/poap`, labelled `poap-agent`, linking back to the run.
+
+After reviewing:
+
+- **A PR**: review and merge it, or close it with a comment.
+- **An issue**: fix the cause, then **close it**. While it is open the finding is skipped; once
+  closed, the agent reports it again if the error comes back.
+
+To pause the schedule: `gh workflow disable investigate.yml --repo HelmiTrabelsi/poap-agent`
+(`enable` to resume; manual runs need it enabled).
+
+### Troubleshooting
+
+| Symptom (run log)                              | Cause, fix                                                          |
+| ---------------------------------------------- | ------------------------------------------------------------------- |
+| collect: `Loki answered 401`                   | `LOKI_USER` or `GRAFANA_READ_TOKEN`                                 |
+| collect: `Could not create installation token` | `APP_ID`, `APP_PRIVATE_KEY`, or the App not installed on `poap`     |
+| Claude Code: `Invalid API key`                 | `ANTHROPIC_API_KEY` is wrong: fix it, or use the subscription token |
+| Claude Code: `401 Invalid bearer token`        | the token was copied wrong: [The Claude token](#the-claude-token)   |
+| A PR that only changes generated files         | a build output tracked in git: restore it after the build step      |
+| The same error is not reported again           | its issue or PR is still open                                       |
 
 ## Develop
 
@@ -74,6 +141,6 @@ To run the collector against Grafana locally, set `LOKI_URL`, `LOKI_USER` and
 
 ## Costs
 
-Runs weekly (Mondays 06:23 UTC, over the past week) or by hand (Actions → _Investigate_ → _Run workflow_, with a window in hours). Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
+Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
 (bounded by `--max-turns 60`) and up to 45 minutes of Actions time. `max_findings` (3) and
 `max-parallel` (2) cap a burst.
