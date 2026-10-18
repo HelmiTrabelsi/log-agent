@@ -115,7 +115,11 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
       - name: Install and build (before the agent, so it needs no network for this)
         working-directory: target
-        run: pnpm install --frozen-lockfile && pnpm turbo run build --ui=stream
+        # The build rewrites some tracked files (e.g. Next's next-env.d.ts): restored, so the only
+        # changes the next steps see are the agent's
+        run: |
+          pnpm install --frozen-lockfile && pnpm turbo run build --ui=stream
+          git checkout -- . && git status --short
       - name: The finding
         working-directory: target
         env:
