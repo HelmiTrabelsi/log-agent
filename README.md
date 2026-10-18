@@ -74,6 +74,6 @@ To run the collector against Grafana locally, set `LOKI_URL`, `LOKI_USER` and
 
 ## Costs
 
-Runs weekly (Mondays 06:23 UTC, over the past week) or by hand (Actions → *Investigate* → *Run workflow*, with a window in hours). Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
+Runs weekly (Mondays 06:23 UTC, over the past week) or by hand (Actions → _Investigate_ → _Run workflow_, with a window in hours). Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
 (bounded by `--max-turns 60`) and up to 45 minutes of Actions time. `max_findings` (3) and
 `max-parallel` (2) cap a burst.
