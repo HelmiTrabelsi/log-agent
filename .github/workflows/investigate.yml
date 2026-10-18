@@ -62,12 +62,13 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           repo="$TARGET_OWNER/$TARGET_REPO"
-          fresh='[]'
-          for row in $(jq -c '.[]' findings.json); do
-            fp=$(jq -r .fingerprint <<< "$row")
+          # Fingerprints are hex (no spaces): safe to loop over, unlike the findings' text
+          handled='[]'
+          for fp in $(jq -r '.[].fingerprint' findings.json); do
             open=$(gh search issues "poap-agent:$fp" --repo "$repo" --state open --json number --jq length)
-            if [ "$open" = "0" ]; then fresh=$(jq -c --argjson r "$row" '. + [$r]' <<< "$fresh"); fi
+            if [ "$open" != "0" ]; then handled=$(jq -c --arg f "$fp" '. + [$f]' <<< "$handled"); fi
           done
+          fresh=$(jq -c --argjson h "$handled" '[.[] | select(.fingerprint as $f | $h | index($f) | not)]' findings.json)
           echo "findings=$fresh" >> "$GITHUB_OUTPUT"
           echo "New findings: $(jq length <<< "$fresh")"
 

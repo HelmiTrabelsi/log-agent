@@ -42,7 +42,8 @@ schedule (6 h) ─► collect: Loki errors, grouped, minus those with an open PR
    - name: e.g. `poap-agent`; homepage: this repo; webhook: off;
    - repository permissions: **Contents** read and write, **Pull requests** read and write,
      **Issues** read and write, **Metadata** read;
-   - _Install_ it on `HelmiTrabelsi/poap` only; generate a **private key** (.pem).
+   - _Install_ it on `HelmiTrabelsi/poap` only;
+   - **Credentials** (left sidebar of the App's settings) → **Key pairs** → **New key**: the .pem.
 2. **Grafana Cloud read token.** grafana.com → your stack → _Access policies_ → a policy with
    `logs:read` only → a token. The Loki URL and user (instance id) are on the stack's _Loki →
    Details_ page.
