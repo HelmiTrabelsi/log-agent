@@ -127,15 +127,36 @@ jobs:
       - name: Claude Code investigates
         working-directory: target
         env:
+          # Either an API key (console.anthropic.com) or a subscription token (`claude setup-token`)
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ vars.CLAUDE_MODEL || 'claude-opus-5-5' }}
         run: |
+          # A subscription token stored as ANTHROPIC_API_KEY: use it as what it is
+          if [[ "$ANTHROPIC_API_KEY" == sk-ant-oat* ]]; then
+            export CLAUDE_CODE_OAUTH_TOKEN="$ANTHROPIC_API_KEY"; unset ANTHROPIC_API_KEY
+          fi
+          [ -z "$ANTHROPIC_API_KEY" ] && unset ANTHROPIC_API_KEY
+          [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && unset CLAUDE_CODE_OAUTH_TOKEN
+          # No credential: report the finding as an issue, without a model
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            {
+              echo "**No model configured**: the finding, as collected. Set ANTHROPIC_API_KEY or"
+              echo "CLAUDE_CODE_OAUTH_TOKEN on poap-agent to have it investigated."
+              echo; echo '```json'; jq . finding.json; echo '```'
+            } > .agent/REPORT.md
+            exit 0
+          fi
+          status=0
           npx -y @anthropic-ai/claude-code@latest -p "$(cat ../agent/prompts/fix-finding.md)" \
-            --model "${{ vars.CLAUDE_MODEL || 'claude-opus-5-5' }}" \
+            --model "$MODEL" \
             --max-turns 60 \
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git grep:*),Bash(git status),Bash(pnpm --filter:*),Bash(pnpm turbo run:*)" \
             --disallowedTools "WebFetch,WebSearch" \
-            --output-format json > ../claude.json
-          jq -r '.result // empty' ../claude.json | tail -20
+            --output-format json > ../claude.json || status=$?
+          # The outcome (or the error: authentication, credit, model name…), and its cost
+          jq -r '"turns: \(.num_turns // "?"), cost: \(.total_cost_usd // "?") USD, error: \(.is_error // false)", (.result // empty)' ../claude.json 2>/dev/null | tail -25 || cat ../claude.json
+          exit "$status"
 
       # The workflow, not the model, decides what leaves the runner
       - name: Check the change
