@@ -7,7 +7,7 @@ becomes a pull request; anything else becomes an issue with its findings. It is 
 Actions run that produced it. It never merges.
 
 ```
-schedule (6 h) ─► collect: Loki errors, grouped, minus those with an open PR or issue
+weekly / manual ─► collect: Loki errors, grouped, minus those with an open PR or issue
                     └─► fix (one job per finding, in parallel)
                           Claude Code reads the code, fixes, tests, writes a report
                           the workflow checks the change ─► pull request, or issue
@@ -74,6 +74,6 @@ To run the collector against Grafana locally, set `LOKI_URL`, `LOKI_USER` and
 
 ## Costs
 
-Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
+Runs weekly (Mondays 06:23 UTC, over the past week) or by hand (Actions → *Investigate* → *Run workflow*, with a window in hours). Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
 (bounded by `--max-turns 60`) and up to 45 minutes of Actions time. `max_findings` (3) and
 `max-parallel` (2) cap a burst.

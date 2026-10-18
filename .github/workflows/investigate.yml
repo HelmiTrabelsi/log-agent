@@ -6,12 +6,12 @@ name: Investigate
 
 on:
   schedule:
-    - cron: "23 */6 * * *" # every 6 hours (off the hour)
+    - cron: "23 6 * * 1" # Mondays, 06:23 UTC: the past week (off the hour)
   workflow_dispatch:
     inputs:
       window_hours:
         description: Look at errors from the last N hours
-        default: "6"
+        default: "168"
       max_findings:
         description: Investigate at most N findings
         default: "3"
@@ -46,7 +46,8 @@ jobs:
           LOKI_URL: ${{ vars.LOKI_URL }}
           LOKI_USER: ${{ vars.LOKI_USER }}
           GRAFANA_READ_TOKEN: ${{ secrets.GRAFANA_READ_TOKEN }}
-          WINDOW_HOURS: ${{ inputs.window_hours || '6' }}
+          # A scheduled run looks back one week, the time since the previous one
+          WINDOW_HOURS: ${{ inputs.window_hours || '168' }}
           MAX_FINDINGS: ${{ inputs.max_findings || '3' }}
         run: node scripts/collect.mjs > findings.json && cat findings.json
       - uses: actions/create-github-app-token@v2
