@@ -2,7 +2,8 @@ name: Investigate
 
 # Reads POAP's production errors in Grafana Cloud and, for each new one, lets Claude Code look for
 # the root cause in HelmiTrabelsi/poap. A fix becomes a pull request from the poap-agent GitHub
-# App; anything else becomes an issue. Never merges.
+# App; a code bug it could not fix becomes an issue; anything else (outage, health check,
+# configuration) is only logged. Never merges.
 
 on:
   schedule:
@@ -175,7 +176,17 @@ jobs:
           rm -f finding.json
           changed=$(git status --porcelain | awk '{print $2}' | grep -v '^\.agent/' || true)
           echo "Changed: ${changed:-none}"
-          if [ -z "$changed" ]; then echo "kind=issue" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ -z "$changed" ]; then
+            # Only a bug in the code is worth an issue: outages, health checks, config are not
+            if [ "$(tr -d '[:space:]' < .agent/VERDICT 2>/dev/null)" = "code" ]; then
+              echo "kind=issue" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::Not a code bug (verdict: $(cat .agent/VERDICT 2>/dev/null || echo none)): no issue"
+              cat .agent/REPORT.md 2>/dev/null || true
+              echo "kind=none" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
           if echo "$changed" | grep -Eq '^(\.github/|deploy/|Dockerfile|\.env|.*\.lock|pnpm-lock\.yaml|.*package\.json$)'; then
             echo "::warning::The change touches protected files: opening an issue instead"
             git checkout -- . && git clean -fd -e .agent
@@ -184,6 +195,7 @@ jobs:
           echo "kind=pr" >> "$GITHUB_OUTPUT"
 
       - name: Open the pull request or the issue
+        if: steps.change.outputs.kind != 'none'
         working-directory: target
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

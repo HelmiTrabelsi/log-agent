@@ -2,7 +2,9 @@
 
 An automated agent that reads POAP's production errors in Grafana Cloud and, for each new one,
 looks for the root cause in [HelmiTrabelsi/poap](https://github.com/HelmiTrabelsi/poap). A fix
-becomes a pull request; anything else becomes an issue with its findings. It is a GitHub App
+becomes a pull request; a code bug it could not fix becomes an issue with its findings; anything
+else (an outage, a failing health check, configuration, infrastructure) is only logged in the run.
+It is a GitHub App
 (PRs show as `app/<app-name>`, commits as `<app-name>[bot]`), and every PR or issue links the
 Actions run that produced it. It never merges.
 
@@ -59,8 +61,8 @@ weekly / manual ─► collect: Loki errors, grouped, minus those with an open P
    | Variable | `LOKI_USER`               | the Loki instance id (a number)                                                        |
    | Variable | `CLAUDE_MODEL`            | optional, default `claude-opus-5-5`                                                    |
 
-   Without either Claude credential, the agent is skipped and every new finding becomes an issue
-   with the raw finding (no model, no cost).
+   Without either Claude credential, the agent is skipped and no PR or issue is opened: the raw
+   finding is only printed in the run (no model, no cost).
 
 4. **Target repo:** a branch ruleset on `main` requiring a pull request review (enforced on private
    repos with GitHub Pro).
@@ -107,8 +109,10 @@ What a run does:
    there, with no model call.
 2. **fix &lt;fingerprint&gt;**, one job per new finding: Claude Code investigates (its last lines
    show the turns, the estimated cost and its summary), then the workflow opens a **pull request**
-   (a code fix with its test) or an **issue** (not a code bug, or a change it may not make) on
-   `HelmiTrabelsi/poap`, labelled `poap-agent`, linking back to the run.
+   (a code fix with its test) or an **issue** (a code bug it could not or may not fix) on
+   `HelmiTrabelsi/poap`, labelled `poap-agent`, linking back to the run. When the cause is not
+   in the code (outage, health check, configuration…), it opens nothing and prints the report in
+   the run; that finding comes back in the next run while the error lasts.
 
 After reviewing:
 
