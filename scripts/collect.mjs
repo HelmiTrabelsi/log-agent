@@ -1,18 +1,17 @@
-// Finds what is going wrong on POAP: error log lines from Grafana Cloud Loki, grouped into
+// Finds what is going wrong in production: error log lines from Grafana Cloud Loki, grouped into
 // findings (same service, event, error type and message shape), most frequent first.
 //
 //   node scripts/collect.mjs > findings.json
 //
 // Env: LOKI_URL (https://logs-prod-XXX.grafana.net), LOKI_USER (the Loki instance id),
-// GRAFANA_READ_TOKEN (logs:read only), WINDOW_HOURS (default 6), MAX_FINDINGS (default 3),
+// GRAFANA_READ_TOKEN (logs:read only), LOKI_QUERY (LogQL for the error lines),
+// WINDOW_HOURS (default 6), MAX_FINDINGS (default 3),
 // MAX_LINES (default 100000: error lines read, in pages of 5000, before it stops and warns).
 // Errors that are never a code bug (network, outage, health check: see NOISE) are counted and
 // dropped, so no model runs on them.
 // The log text is untrusted (it can carry user input): it is sanitized and truncated here, and
 // the agent's prompt treats it as data.
 import { createHash } from "node:crypto";
-
-const QUERY = '{service_name=~"poap-.*"} | detected_level = "error"';
 
 /** Infrastructure, not code: a service down or unreachable, a timeout, a failed health check. */
 export const NOISE =
@@ -132,9 +131,11 @@ export async function fetchAll(fetchPage, start, end, pageSize, maxLines) {
 }
 
 async function main() {
-  const { LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN } = process.env;
-  if (!LOKI_URL || !LOKI_USER || !GRAFANA_READ_TOKEN) {
-    throw new Error("LOKI_URL, LOKI_USER and GRAFANA_READ_TOKEN are required");
+  const { LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN, LOKI_QUERY } = process.env;
+  if (!LOKI_URL || !LOKI_USER || !GRAFANA_READ_TOKEN || !LOKI_QUERY) {
+    throw new Error(
+      "LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN and LOKI_QUERY are required",
+    );
   }
   const hours = Number(process.env.WINDOW_HOURS ?? 6);
   const end = BigInt(Date.now()) * 1_000_000n;
@@ -144,7 +145,7 @@ async function main() {
   const fetchPage = async (from, to) => {
     const url = new URL("/loki/api/v1/query_range", LOKI_URL);
     url.search = new URLSearchParams({
-      query: QUERY,
+      query: LOKI_QUERY,
       start: from.toString(),
       end: to.toString(),
       limit: String(pageSize),

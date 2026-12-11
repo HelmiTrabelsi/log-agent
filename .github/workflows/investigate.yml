@@ -1,73 +1,122 @@
 name: Investigate
 
-# Reads POAP's production errors in Grafana Cloud and, for each new one, lets Claude Code look for
-# the root cause in HelmiTrabelsi/poap. A fix becomes a pull request from the poap-agent GitHub
-# App; a code bug it could not fix becomes an issue; anything else (outage, health check,
-# configuration) is only logged. Never merges.
+# A reusable workflow: any repository calls it on a schedule (see examples/). It reads that
+# repository's production errors in Grafana Cloud Loki and, for each new one, lets Claude Code look
+# for the root cause in the repository. A fix becomes a pull request; a code bug it could not fix
+# becomes an issue; anything else (outage, health check, configuration) is only logged. Never merges.
 
 on:
-  schedule:
-    - cron: "23 6 * * 1" # Mondays, 06:23 UTC: the past week (off the hour)
-  workflow_dispatch:
+  workflow_call:
     inputs:
+      loki_url:
+        description: Grafana Cloud Loki URL, e.g. https://logs-prod-XXX.grafana.net
+        type: string
+        required: true
+      loki_user:
+        description: The Loki instance id (a number)
+        type: string
+        required: true
+      loki_query:
+        description: LogQL selecting the error lines, e.g. {service_name=~"shop-.*"} | detected_level = "error"
+        type: string
+        required: true
       window_hours:
         description: Look at errors from the last N hours
-        default: "168"
+        type: number
+        default: 168
       max_findings:
-        description: Investigate at most N findings
-        default: "3"
-
-concurrency:
-  group: investigate
-  cancel-in-progress: false
-
-permissions:
-  contents: read
-  actions: read # to list the not-code-<fingerprint> artifacts
-
-env:
-  TARGET_OWNER: HelmiTrabelsi
-  TARGET_REPO: poap
-  LABEL: poap-agent
+        description: Investigate at most N findings (most frequent)
+        type: number
+        default: 3
+      setup:
+        description: Shell run in the repository before the build (toolchains, install); append to $GITHUB_PATH for later steps
+        type: string
+        default: ""
+      build:
+        description: Shell build command, run before the agent so it needs no network
+        type: string
+        default: ""
+      node_version:
+        type: string
+        default: "24"
+      allowed_commands:
+        description: Extra commands the agent may run, in Claude Code syntax, e.g. Bash(npm test:*),Bash(npm run lint:*)
+        type: string
+        default: ""
+      protected_paths:
+        description: Extended regex of paths the agent may not change (such a change becomes an issue)
+        type: string
+        default: '^(\.github/|deploy/|Dockerfile|\.env|.*\.lock|pnpm-lock\.yaml|package-lock\.json|.*package\.json$)'
+      brief:
+        description: The repository's brief for the agent (where the code is, how to test it, the log schema)
+        type: string
+        default: .github/log-agent.md
+      model:
+        type: string
+        default: claude-opus-5-5
+      app_id:
+        description: A GitHub App's id, to open PRs as the App (CI runs on them); empty uses GITHUB_TOKEN
+        type: string
+        default: ""
+      label:
+        type: string
+        default: poap-agent
+      agent_ref:
+        description: The poap-agent ref whose scripts and prompt run, the same as the @ref you call
+        type: string
+        default: v1
+    secrets:
+      GRAFANA_READ_TOKEN:
+        description: A Grafana Cloud token with logs:read only
+        required: true
+      ANTHROPIC_API_KEY:
+        description: An API key (console.anthropic.com); or CLAUDE_CODE_OAUTH_TOKEN
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: A subscription token (claude setup-token)
+        required: false
+      APP_PRIVATE_KEY:
+        description: The GitHub App's private key, with app_id
+        required: false
 
 jobs:
-  # ─── What is new: Grafana, then minus what already has an open PR or issue ────
+  # ─── What is new: Loki, then minus what already has an open PR or issue ──────
   collect:
     name: collect findings
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read # to list the not-code-<fingerprint> artifacts
     outputs:
       findings: ${{ steps.new.outputs.findings }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          repository: HelmiTrabelsi/poap-agent
+          ref: ${{ inputs.agent_ref }}
+          path: agent
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: ${{ inputs.node_version }}
       - name: Errors from Grafana Cloud
         env:
-          LOKI_URL: ${{ vars.LOKI_URL }}
-          LOKI_USER: ${{ vars.LOKI_USER }}
+          LOKI_URL: ${{ inputs.loki_url }}
+          LOKI_USER: ${{ inputs.loki_user }}
+          LOKI_QUERY: ${{ inputs.loki_query }}
           GRAFANA_READ_TOKEN: ${{ secrets.GRAFANA_READ_TOKEN }}
-          # A scheduled run looks back one week, the time since the previous one
-          WINDOW_HOURS: ${{ inputs.window_hours || '168' }}
-          MAX_FINDINGS: ${{ inputs.max_findings || '3' }}
-        run: node scripts/collect.mjs > findings.json && cat findings.json
-      - uses: actions/create-github-app-token@v2
-        id: app
-        with:
-          app-id: ${{ vars.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ env.TARGET_OWNER }}
-          repositories: ${{ env.TARGET_REPO }}
+          WINDOW_HOURS: ${{ inputs.window_hours }}
+          MAX_FINDINGS: ${{ inputs.max_findings }}
+        run: node agent/scripts/collect.mjs > findings.json && cat findings.json
       - name: Skip findings already handled (an open PR or issue, or judged not code lately)
         id: new
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          AGENT_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          repo="$TARGET_OWNER/$TARGET_REPO"
           # Judged not a code bug in the last 28 days: a not-code-<fingerprint> artifact, unexpired
-          quiet=$(GH_TOKEN="$AGENT_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+          quiet=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
             --jq '.artifacts[] | select(.expired | not) | .name | select(startswith("not-code-")) | ltrimstr("not-code-")')
           # Fingerprints are hex (no spaces): safe to loop over, unlike the findings' text
           handled='[]'
@@ -76,7 +125,7 @@ jobs:
               echo "$fp: judged not a code bug lately, skipped"
               handled=$(jq -c --arg f "$fp" '. + [$f]' <<< "$handled"); continue
             fi
-            open=$(gh search issues "poap-agent:$fp" --repo "$repo" --state open --json number --jq length)
+            open=$(gh search issues "poap-agent:$fp" --repo "$GITHUB_REPOSITORY" --state open --json number --jq length)
             if [ "$open" != "0" ]; then handled=$(jq -c --arg f "$fp" '. + [$f]' <<< "$handled"); fi
           done
           fresh=$(jq -c --argjson h "$handled" '[.[] | select(.fingerprint as $f | $h | index($f) | not)]' findings.json)
@@ -90,6 +139,10 @@ jobs:
     if: needs.collect.outputs.findings != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -98,38 +151,36 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          repository: HelmiTrabelsi/poap-agent
+          ref: ${{ inputs.agent_ref }}
           path: agent
       - uses: actions/create-github-app-token@v2
+        if: inputs.app_id != ''
         id: app
         with:
-          app-id: ${{ vars.APP_ID }}
+          app-id: ${{ inputs.app_id }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ env.TARGET_OWNER }}
-          repositories: ${{ env.TARGET_REPO }}
+          # No owner or repositories: the token is scoped to the calling repository only
       - uses: actions/checkout@v6
         with:
-          repository: ${{ env.TARGET_OWNER }}/${{ env.TARGET_REPO }}
-          token: ${{ steps.app.outputs.token }}
           path: target
           submodules: recursive
           fetch-depth: 0 # the finding's `version` is any commit
           # The agent step must not find a token in .git/config
           persist-credentials: false
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: target/package.json
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: target/pnpm-lock.yaml
-      - uses: foundry-rs/foundry-toolchain@v1
-      - name: Install and build (before the agent, so it needs no network for this)
+          node-version: ${{ inputs.node_version }}
+      - name: Set up and build (before the agent, so it needs no network for this)
         working-directory: target
-        # The build rewrites some tracked files (e.g. Next's next-env.d.ts): restored, so the only
+        env:
+          SETUP: ${{ inputs.setup }}
+          BUILD: ${{ inputs.build }}
+        # The build can rewrite tracked files (e.g. Next's next-env.d.ts): restored, so the only
         # changes the next steps see are the agent's
         run: |
-          pnpm install --frozen-lockfile && pnpm turbo run build --ui=stream
+          eval "$SETUP"
+          eval "$BUILD"
           git checkout -- . && git status --short
       - name: The finding
         working-directory: target
@@ -142,10 +193,11 @@ jobs:
       - name: Claude Code investigates
         working-directory: target
         env:
-          # Either an API key (console.anthropic.com) or a subscription token (`claude setup-token`)
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          MODEL: ${{ vars.CLAUDE_MODEL || 'claude-opus-5-5' }}
+          MODEL: ${{ inputs.model }}
+          BRIEF: ${{ inputs.brief }}
+          ALLOWED: ${{ inputs.allowed_commands }}
         run: |
           # A subscription token stored as ANTHROPIC_API_KEY: use it as what it is
           if [[ "$ANTHROPIC_API_KEY" == sk-ant-oat* ]]; then
@@ -153,20 +205,23 @@ jobs:
           fi
           [ -z "$ANTHROPIC_API_KEY" ] && unset ANTHROPIC_API_KEY
           [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && unset CLAUDE_CODE_OAUTH_TOKEN
-          # No credential: report the finding as an issue, without a model
+          # No credential: only the finding, in the run log
           if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-            {
-              echo "**No model configured**: the finding, as collected. Set ANTHROPIC_API_KEY or"
-              echo "CLAUDE_CODE_OAUTH_TOKEN on poap-agent to have it investigated."
-              echo; echo '```json'; jq . finding.json; echo '```'
-            } > .agent/REPORT.md
+            echo "::warning::No ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN: the finding is not investigated"
+            jq . finding.json
             exit 0
           fi
+          prompt=$(cat ../agent/prompts/fix-finding.md)
+          if [ -f "$BRIEF" ]; then
+            prompt+=$'\n\n## About this repository\n\n'"$(cat "$BRIEF")"
+          else
+            echo "::warning::No brief at $BRIEF: the agent knows nothing of this repository's layout or checks"
+          fi
           status=0
-          npx -y @anthropic-ai/claude-code@latest -p "$(cat ../agent/prompts/fix-finding.md)" \
+          npx -y @anthropic-ai/claude-code@latest -p "$prompt" \
             --model "$MODEL" \
             --max-turns 60 \
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git grep:*),Bash(git status),Bash(pnpm --filter:*),Bash(pnpm turbo run:*)" \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git grep:*),Bash(git status)${ALLOWED:+,$ALLOWED}" \
             --disallowedTools "WebFetch,WebSearch" \
             --output-format json > ../claude.json || status=$?
           # The outcome (or the error: authentication, credit, model name…), and its cost
@@ -181,6 +236,8 @@ jobs:
       - name: Check the change
         id: change
         working-directory: target
+        env:
+          PROTECTED: ${{ inputs.protected_paths }}
         run: |
           rm -f finding.json
           changed=$(git status --porcelain | awk '{print $2}' | grep -v '^\.agent/' || true)
@@ -197,7 +254,7 @@ jobs:
             fi
             exit 0
           fi
-          if echo "$changed" | grep -Eq '^(\.github/|deploy/|Dockerfile|\.env|.*\.lock|pnpm-lock\.yaml|.*package\.json$)'; then
+          if echo "$changed" | grep -Eq "$PROTECTED"; then
             echo "::warning::The change touches protected files: opening an issue instead"
             git checkout -- . && git clean -fd -e .agent
             echo "kind=issue" >> "$GITHUB_OUTPUT"; exit 0
@@ -218,15 +275,17 @@ jobs:
         if: steps.change.outputs.kind != 'none'
         working-directory: target
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          LABEL: ${{ inputs.label }}
+          BASE: ${{ github.ref_name }}
           FP: ${{ matrix.finding.fingerprint }}
           TITLE: "${{ matrix.finding.service }}: ${{ matrix.finding.event || matrix.finding.errType || 'error' }}"
           KIND: ${{ steps.change.outputs.kind }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRACE: ${{ matrix.finding.sample.traceId }}
         run: |
-          repo="$TARGET_OWNER/$TARGET_REPO"
+          repo="$GITHUB_REPOSITORY"
           report=".agent/REPORT.md"
           [ -f "$report" ] || echo "The agent wrote no report: see the run." > "$report"
           {
@@ -241,13 +300,15 @@ jobs:
             gh issue create --repo "$repo" --title "$TITLE" --body-file ../body.md --label "$LABEL"
             exit 0
           fi
-          bot_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          # The App's bot, or github-actions[bot] (id 41898282) without an App
+          bot="${APP_SLUG:-github-actions}[bot]"
+          bot_id=$( [ -n "$APP_SLUG" ] && gh api "/users/$bot" --jq .id || echo 41898282 )
+          git config user.name "$bot"
+          git config user.email "${bot_id}+${bot}@users.noreply.github.com"
           branch="poap-agent/$FP"
           git checkout -b "$branch"
           git add -A -- . ':!.agent'
           git commit -m "fix: $TITLE" -m "poap-agent:$FP"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "$branch"
-          gh pr create --repo "$repo" --base main --head "$branch" --title "fix: $TITLE" \
+          gh pr create --repo "$repo" --base "$BASE" --head "$branch" --title "fix: $TITLE" \
             --body-file ../body.md --label "$LABEL"
