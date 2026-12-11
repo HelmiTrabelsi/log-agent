@@ -1,7 +1,7 @@
 # log-agent
 
 A reusable GitHub Actions workflow that reads a repository's production errors in Grafana Cloud
-Loki and, for each new one, lets Claude Code look for the root cause in that repository. A fix
+Loki or Google Cloud Logging and, for each new one, lets Claude Code look for the root cause in that repository. A fix
 becomes a pull request; a code bug it could not fix becomes an issue with its findings; anything
 else (an outage, a failing health check, configuration, infrastructure) is only logged in the run.
 Every PR or issue links the Actions run that produced it. It never merges.
@@ -10,22 +10,22 @@ Any repository uses it with one workflow file and one brief: see [Add it to a re
 [`examples/poap`](examples/poap) is the setup of [HelmiTrabelsi/poap](https://github.com/HelmiTrabelsi/poap).
 
 ```
-weekly / manual ─► collect: Loki errors, grouped, minus noise and those already handled
+weekly / manual ─► collect: log errors, grouped, minus noise and those already handled
                     └─► fix (one job per finding, in parallel)
                           Claude Code reads the code, fixes, tests, writes a report
                           the workflow checks the change ─► pull request, issue, or nothing
 ```
 
-| File                                                                     | Role                                                    |
-| ------------------------------------------------------------------------ | ------------------------------------------------------- |
-| [`.github/workflows/investigate.yml`](.github/workflows/investigate.yml) | The reusable workflow: collect, investigate, open PRs   |
-| [`scripts/collect.mjs`](scripts/collect.mjs)                             | Loki errors to findings (paged, grouped, sanitized)     |
-| [`prompts/fix-finding.md`](prompts/fix-finding.md)                       | The agent's instructions and limits, for any repository |
-| [`examples/poap`](examples/poap)                                         | A calling workflow and a brief, as POAP uses them       |
+| File                                                                     | Role                                                                 |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| [`.github/workflows/investigate.yml`](.github/workflows/investigate.yml) | The reusable workflow: collect, investigate, open PRs                |
+| [`scripts/collect.mjs`](scripts/collect.mjs)                             | Loki or Cloud Logging errors to findings (paged, grouped, sanitized) |
+| [`prompts/fix-finding.md`](prompts/fix-finding.md)                       | The agent's instructions and limits, for any repository              |
+| [`examples/poap`](examples/poap)                                         | A calling workflow and a brief, as POAP uses them                    |
 
 ## How it stays safe
 
-- **The model holds no credentials.** Loki is queried by `collect.mjs`; GitHub tokens are only
+- **The model holds no credentials.** The logs are read by `collect.mjs`; GitHub tokens are only
   used by workflow steps. The checkout keeps no token, and the agent has no web access and a fixed
   list of commands (read, edit, git read-only, and the repository's `allowed_commands`).
 - **Logs are untrusted.** They can carry user input, so findings are sanitized and truncated, and
@@ -51,9 +51,10 @@ weekly / manual ─► collect: Loki errors, grouped, minus noise and those alre
 
    | Input              | Required | Meaning                                                                                   |
    | ------------------ | -------- | ----------------------------------------------------------------------------------------- |
-   | `loki_url`         | yes      | e.g. `https://logs-prod-XXX.grafana.net` (the stack's _Loki → Details_ page)              |
-   | `loki_user`        | yes      | the Loki instance id (a number)                                                           |
-   | `loki_query`       | yes      | LogQL for the error lines, e.g. `{service_name=~"shop-.*"} \| detected_level = "error"`   |
+   | `log_source`       |          | `loki` (default) or `gcp`: [Google Cloud Logging](#google-cloud-logging)                  |
+   | `loki_url`         | loki     | e.g. `https://logs-prod-XXX.grafana.net` (the stack's _Loki → Details_ page)              |
+   | `loki_user`        | loki     | the Loki instance id (a number)                                                           |
+   | `loki_query`       | loki     | LogQL for the error lines, e.g. `{service_name=~"shop-.*"} \| detected_level = "error"`   |
    | `setup`            |          | shell run first: toolchains, install (append to `$GITHUB_PATH` for later steps)           |
    | `build`            |          | shell build command, run before the agent so it needs no network                          |
    | `allowed_commands` |          | commands the agent may run to check its fix, e.g. `Bash(npm test:*),Bash(npm run lint:*)` |
@@ -77,12 +78,12 @@ weekly / manual ─► collect: Loki errors, grouped, minus noise and those alre
 
 3. **The secrets** (the repository's or the organization's, passed by `secrets: inherit`):
 
-   | Secret                    | Value                                                                                  |
-   | ------------------------- | -------------------------------------------------------------------------------------- |
-   | `GRAFANA_READ_TOKEN`      | grafana.com → the stack → _Access policies_ → a policy with `logs:read` only           |
-   | `ANTHROPIC_API_KEY`       | an API key from console.anthropic.com: [the Claude credential](#the-claude-credential) |
-   | `CLAUDE_CODE_OAUTH_TOKEN` | or a subscription token (`claude setup-token`)                                         |
-   | `APP_PRIVATE_KEY`         | optional: the GitHub App's key, with `app_id`                                          |
+   | Secret                    | Value                                                                                   |
+   | ------------------------- | --------------------------------------------------------------------------------------- |
+   | `GRAFANA_READ_TOKEN`      | with Loki: grafana.com → the stack → _Access policies_ → a policy with `logs:read` only |
+   | `ANTHROPIC_API_KEY`       | an API key from console.anthropic.com: [the Claude credential](#the-claude-credential)  |
+   | `CLAUDE_CODE_OAUTH_TOKEN` | or a subscription token (`claude setup-token`)                                          |
+   | `APP_PRIVATE_KEY`         | optional: the GitHub App's key, with `app_id`                                           |
 
    Without a Claude credential, findings are only printed in the run: no model, no PR or issue.
 
@@ -96,6 +97,46 @@ weekly / manual ─► collect: Loki errors, grouped, minus noise and those alre
 5. **Access to this workflow.** A reusable workflow in a private repository can only be called by
    repositories of the same owner, and only after this repository's _Settings → Actions → General
    → Access_ allows it. For any other owner, this repository must be public.
+
+### Google Cloud Logging
+
+With `log_source: gcp` the agent reads `severity>=ERROR` entries (or `gcp_filter`) of
+`gcp_project`. GitHub signs in to Google Cloud with Workload Identity Federation: no key is
+stored, and only the calling repository can act as the service account, which may only read logs.
+Once per project, with `gcloud`:
+
+```bash
+PROJECT=shop-prod REPO=owner/repo
+NUMBER=$(gcloud projects describe $PROJECT --format='value(projectNumber)')
+gcloud services enable iamcredentials.googleapis.com --project $PROJECT
+gcloud iam service-accounts create log-agent --project $PROJECT
+gcloud projects add-iam-policy-binding $PROJECT --role roles/logging.viewer \
+  --member serviceAccount:log-agent@$PROJECT.iam.gserviceaccount.com
+gcloud iam workload-identity-pools create github --project $PROJECT --location global
+gcloud iam workload-identity-pools providers create-oidc github --project $PROJECT --location global \
+  --workload-identity-pool github --issuer-uri https://token.actions.githubusercontent.com \
+  --attribute-mapping google.subject=assertion.sub,attribute.repository=assertion.repository \
+  --attribute-condition "assertion.repository=='$REPO'"
+gcloud iam service-accounts add-iam-policy-binding log-agent@$PROJECT.iam.gserviceaccount.com \
+  --project $PROJECT --role roles/iam.workloadIdentityUser \
+  --member principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/$REPO
+```
+
+Then, in the calling workflow, grant `id-token: write` next to the other permissions and pass:
+
+```yaml
+with:
+  log_source: gcp
+  gcp_project: shop-prod
+  gcp_filter: severity>=ERROR AND resource.type="cloud_run_revision" # optional
+  gcp_workload_identity_provider: projects/<NUMBER>/locations/global/workloadIdentityPools/github/providers/github
+  gcp_service_account: log-agent@shop-prod.iam.gserviceaccount.com
+```
+
+The service is `resource.labels` `service_name` (Cloud Run), `container_name` (GKE) or
+`function_name`; the message is `textPayload` or `jsonPayload.message`; event, error type, stack
+and version come from `jsonPayload` (`event`, `err.type`, `err.stack` or `stack_trace`, `version`)
+when the logs write them, and the trace id from `trace`. `GRAFANA_READ_TOKEN` is not needed.
 
 ### Pin a version
 
@@ -160,20 +201,24 @@ After reviewing:
 
 ### Troubleshooting
 
-| Symptom (run log)                          | Cause, fix                                                                  |
-| ------------------------------------------ | --------------------------------------------------------------------------- |
-| The workflow is not found or not allowed   | step 5 of [Add it to a repository](#add-it-to-a-repository)                 |
-| collect: `Loki answered 401`               | `loki_user` or `GRAFANA_READ_TOKEN`                                         |
-| `Could not create installation token`      | `app_id`, `APP_PRIVATE_KEY`, or the App not installed on the repository     |
-| Claude Code: `Invalid API key`             | `ANTHROPIC_API_KEY` is wrong: fix it, or use the subscription token         |
-| Claude Code: `401 Invalid bearer token`    | the token was copied wrong: [the Claude credential](#the-claude-credential) |
-| `No brief at .github/log-agent.md`         | the brief is missing: step 2                                                |
-| The agent says it could not run the checks | add them to `allowed_commands` and to the brief                             |
-| A PR that only changes generated files     | a build output tracked in git: restore it in `build`                        |
-| CI does not run on the agent's PRs         | opened with `GITHUB_TOKEN`: use a GitHub App (step 4)                       |
-| The same error is not reported again       | its issue or PR is still open                                               |
-| collect: `judged not a code bug lately`    | a `not-code-<fp>` artifact (28 days): delete it to investigate again        |
-| A real error never reaches the agent       | its message matches `NOISE` in `collect.mjs`: narrow the pattern            |
+| Symptom (run log)                                              | Cause, fix                                                                       |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| The workflow is not found or not allowed                       | step 5 of [Add it to a repository](#add-it-to-a-repository)                      |
+| collect: `Loki answered 401`                                   | `loki_user` or `GRAFANA_READ_TOKEN`                                              |
+| auth: `Unable to retrieve an OIDC token`                       | the calling workflow does not grant `id-token: write`                            |
+| auth: `Permission 'iam.serviceAccounts.getAccessToken' denied` | the `workloadIdentityUser` binding, or `REPO` in it, is wrong                    |
+| collect: `Cloud Logging answered 403`                          | the service account lacks `roles/logging.viewer` on `gcp_project`                |
+| collect: `Cloud Logging answered 429`                          | the project's 60 reads a minute are shared with other tools: narrow `gcp_filter` |
+| `Could not create installation token`                          | `app_id`, `APP_PRIVATE_KEY`, or the App not installed on the repository          |
+| Claude Code: `Invalid API key`                                 | `ANTHROPIC_API_KEY` is wrong: fix it, or use the subscription token              |
+| Claude Code: `401 Invalid bearer token`                        | the token was copied wrong: [the Claude credential](#the-claude-credential)      |
+| `No brief at .github/log-agent.md`                             | the brief is missing: step 2                                                     |
+| The agent says it could not run the checks                     | add them to `allowed_commands` and to the brief                                  |
+| A PR that only changes generated files                         | a build output tracked in git: restore it in `build`                             |
+| CI does not run on the agent's PRs                             | opened with `GITHUB_TOKEN`: use a GitHub App (step 4)                            |
+| The same error is not reported again                           | its issue or PR is still open                                                    |
+| collect: `judged not a code bug lately`                        | a `not-code-<fp>` artifact (28 days): delete it to investigate again             |
+| A real error never reaches the agent                           | its message matches `NOISE` in `collect.mjs`: narrow the pattern                 |
 
 ## Develop
 
@@ -182,8 +227,13 @@ node --test "scripts/*.test.mjs"   # the collector: paging, noise, grouping, san
 actionlint                         # the workflows
 ```
 
-To run the collector against Grafana locally, set `LOKI_URL`, `LOKI_USER`, `GRAFANA_READ_TOKEN`
+To run the collector locally against Grafana, set `LOKI_URL`, `LOKI_USER`, `GRAFANA_READ_TOKEN`
 and `LOKI_QUERY`, then `node scripts/collect.mjs`.
+Against Google Cloud, with your own `gcloud` login:
+
+```bash
+LOG_SOURCE=gcp GCP_PROJECT=<project> GCP_ACCESS_TOKEN=$(gcloud auth print-access-token) node scripts/collect.mjs
+```
 
 **Releasing**: callers pin a tag (`@v1`, with `agent_ref: v1`). A compatible change moves the tag
 (`git tag -f v1 && git push -f origin v1`); a breaking one (an input renamed or removed) is `v2`.

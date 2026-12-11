@@ -1,12 +1,14 @@
-// Finds what is going wrong in production: error log lines from Grafana Cloud Loki, grouped into
-// findings (same service, event, error type and message shape), most frequent first.
+// Finds what is going wrong in production: error log lines from Grafana Cloud Loki or Google Cloud
+// Logging, grouped into findings (same service, event, error type and message shape), most
+// frequent first.
 //
 //   node scripts/collect.mjs > findings.json
 //
-// Env: LOKI_URL (https://logs-prod-XXX.grafana.net), LOKI_USER (the Loki instance id),
-// GRAFANA_READ_TOKEN (logs:read only), LOKI_QUERY (LogQL for the error lines),
-// WINDOW_HOURS (default 6), MAX_FINDINGS (default 3),
-// MAX_LINES (default 100000: error lines read, in pages of 5000, before it stops and warns).
+// Env: LOG_SOURCE (loki, the default, or gcp), WINDOW_HOURS (default 6), MAX_FINDINGS (default 3),
+// MAX_LINES (default 100000: error lines read, page after page, before it stops and warns).
+// loki: LOKI_URL (https://logs-prod-XXX.grafana.net), LOKI_USER (the Loki instance id),
+//   GRAFANA_READ_TOKEN (logs:read only), LOKI_QUERY (LogQL for the error lines).
+// gcp: GCP_PROJECT, GCP_ACCESS_TOKEN (Logs Viewer), GCP_FILTER (default severity>=ERROR).
 // Errors that are never a code bug (network, outage, health check: see NOISE) are counted and
 // dropped, so no model runs on them.
 // The log text is untrusted (it can carry user input): it is sanitized and truncated here, and
@@ -130,18 +132,98 @@ export async function fetchAll(fetchPage, start, end, pageSize, maxLines) {
   return { entries: all, truncated: true };
 }
 
-async function main() {
+/** Google Cloud Logging entries (entries:list) to the same flat entries as Loki's. */
+export function gcpEntries(response) {
+  return (response?.entries ?? []).map((e) => {
+    const json = e.jsonPayload ?? {};
+    const res = e.resource?.labels ?? {};
+    const line =
+      e.textPayload ?? json.message ?? json.msg ?? JSON.stringify(json);
+    return {
+      ns: String(BigInt(Date.parse(e.timestamp)) * 1_000_000n),
+      time: e.timestamp,
+      line,
+      labels: {
+        service_name:
+          res.service_name ??
+          res.container_name ??
+          res.function_name ??
+          e.resource?.type,
+      },
+      metadata: {
+        event: json.event,
+        err_type: json.err_type ?? json.err?.type ?? json.error?.type,
+        err_stack:
+          json.err_stack ??
+          json.err?.stack ??
+          json.error?.stack ??
+          json.stack_trace ??
+          json.stack,
+        context: json.context,
+        // "projects/<project>/traces/<id>": the id
+        trace_id: e.trace?.split("/").pop(),
+        version: json.version ?? e.labels?.version,
+      },
+    };
+  });
+}
+
+/** Every Cloud Logging entry the filter matches, page after page. `fetchPage(token)` returns JSON. */
+export async function fetchAllGcp(fetchPage, maxLines) {
+  const all = [];
+  let token;
+  do {
+    const page = await fetchPage(token);
+    all.push(...gcpEntries(page));
+    token = page.nextPageToken;
+  } while (token && all.length < maxLines);
+  return { entries: all, truncated: Boolean(token) };
+}
+
+async function readGcp(hours, maxLines) {
+  const { GCP_PROJECT, GCP_ACCESS_TOKEN } = process.env;
+  if (!GCP_PROJECT || !GCP_ACCESS_TOKEN) {
+    throw new Error("GCP_PROJECT and GCP_ACCESS_TOKEN are required");
+  }
+  const since = new Date(Date.now() - hours * 3600_000).toISOString();
+  const filter = `(${process.env.GCP_FILTER || "severity>=ERROR"}) AND timestamp>="${since}"`;
+  let first = true;
+  return fetchAllGcp(async (pageToken) => {
+    // entries:list allows 60 requests a minute per project
+    if (!first) await new Promise((r) => setTimeout(r, 1000));
+    first = false;
+    const res = await fetch("https://logging.googleapis.com/v2/entries:list", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${GCP_ACCESS_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        resourceNames: [`projects/${GCP_PROJECT}`],
+        filter,
+        orderBy: "timestamp desc",
+        pageSize: 1000,
+        pageToken,
+      }),
+    });
+    if (!res.ok)
+      throw new Error(
+        `Cloud Logging answered ${res.status}: ${(await res.text()).slice(0, 300)}`,
+      );
+    return res.json();
+  }, maxLines);
+}
+
+async function readLoki(hours, maxLines) {
   const { LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN, LOKI_QUERY } = process.env;
   if (!LOKI_URL || !LOKI_USER || !GRAFANA_READ_TOKEN || !LOKI_QUERY) {
     throw new Error(
       "LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN and LOKI_QUERY are required",
     );
   }
-  const hours = Number(process.env.WINDOW_HOURS ?? 6);
   const end = BigInt(Date.now()) * 1_000_000n;
   const start = end - BigInt(hours * 3600) * 1_000_000_000n;
   const pageSize = 5000; // Loki's default max_entries_limit_per_query
-  const maxLines = Number(process.env.MAX_LINES ?? 100000);
   const fetchPage = async (from, to) => {
     const url = new URL("/loki/api/v1/query_range", LOKI_URL);
     url.search = new URLSearchParams({
@@ -164,7 +246,20 @@ async function main() {
       );
     return res.json();
   };
-  const all = await fetchAll(fetchPage, start, end, pageSize, maxLines);
+  return fetchAll(fetchPage, start, end, pageSize, maxLines);
+}
+
+async function main() {
+  const hours = Number(process.env.WINDOW_HOURS ?? 6);
+  const maxLines = Number(process.env.MAX_LINES ?? 100000);
+  const source = process.env.LOG_SOURCE || "loki";
+  if (source !== "loki" && source !== "gcp") {
+    throw new Error(`LOG_SOURCE must be loki or gcp, not ${source}`);
+  }
+  const all =
+    source === "gcp"
+      ? await readGcp(hours, maxLines)
+      : await readLoki(hours, maxLines);
   console.error(`${all.entries.length} error lines in the last ${hours}h`);
   if (all.truncated) {
     console.error(

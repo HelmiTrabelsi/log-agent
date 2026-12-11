@@ -1,25 +1,45 @@
 name: Investigate
 
 # A reusable workflow: any repository calls it on a schedule (see examples/). It reads that
-# repository's production errors in Grafana Cloud Loki and, for each new one, lets Claude Code look
+# repository's production errors in Grafana Cloud Loki or Google Cloud Logging and, for each new one, lets Claude Code look
 # for the root cause in the repository. A fix becomes a pull request; a code bug it could not fix
 # becomes an issue; anything else (outage, health check, configuration) is only logged. Never merges.
 
 on:
   workflow_call:
     inputs:
+      log_source:
+        description: Where the logs are, loki or gcp
+        type: string
+        default: loki
       loki_url:
-        description: Grafana Cloud Loki URL, e.g. https://logs-prod-XXX.grafana.net
+        description: With loki, the Grafana Cloud Loki URL, e.g. https://logs-prod-XXX.grafana.net
         type: string
-        required: true
+        default: ""
       loki_user:
-        description: The Loki instance id (a number)
+        description: With loki, the Loki instance id (a number)
         type: string
-        required: true
+        default: ""
       loki_query:
-        description: LogQL selecting the error lines, e.g. {service_name=~"shop-.*"} | detected_level = "error"
+        description: With loki, LogQL selecting the error lines, e.g. {service_name=~"shop-.*"} | detected_level = "error"
         type: string
-        required: true
+        default: ""
+      gcp_project:
+        description: With gcp, the Google Cloud project id whose logs are read
+        type: string
+        default: ""
+      gcp_filter:
+        description: With gcp, a Cloud Logging filter for the error lines, e.g. severity>=ERROR AND resource.type="cloud_run_revision"
+        type: string
+        default: severity>=ERROR
+      gcp_workload_identity_provider:
+        description: With gcp, projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+        type: string
+        default: ""
+      gcp_service_account:
+        description: With gcp, the service account to act as (role Logs Viewer only)
+        type: string
+        default: ""
       window_hours:
         description: Look at errors from the last N hours
         type: number
@@ -67,8 +87,8 @@ on:
         default: v1
     secrets:
       GRAFANA_READ_TOKEN:
-        description: A Grafana Cloud token with logs:read only
-        required: true
+        description: With loki, a Grafana Cloud token with logs:read only
+        required: false
       ANTHROPIC_API_KEY:
         description: An API key (console.anthropic.com); or CLAUDE_CODE_OAUTH_TOKEN
         required: false
@@ -85,11 +105,8 @@ jobs:
     name: collect findings
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-      actions: read # to list the not-code-<fingerprint> artifacts
+    # No `permissions:` here: the job takes what the caller grants, so a caller reading Google Cloud
+    # logs can grant id-token: write and a Loki caller need not. It runs no model.
     outputs:
       findings: ${{ steps.new.outputs.findings }}
     steps:
@@ -101,8 +118,20 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node_version }}
-      - name: Errors from Grafana Cloud
+      # GitHub's OIDC token for a short-lived Google token: no key stored anywhere
+      - uses: google-github-actions/auth@v2
+        if: inputs.log_source == 'gcp'
+        id: gcp
+        with:
+          workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+          service_account: ${{ inputs.gcp_service_account }}
+          token_format: access_token
+      - name: Errors from the logs
         env:
+          LOG_SOURCE: ${{ inputs.log_source }}
+          GCP_PROJECT: ${{ inputs.gcp_project }}
+          GCP_FILTER: ${{ inputs.gcp_filter }}
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
           LOKI_URL: ${{ inputs.loki_url }}
           LOKI_USER: ${{ inputs.loki_user }}
           LOKI_QUERY: ${{ inputs.loki_query }}
