@@ -23,6 +23,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read # to list the not-code-<fingerprint> artifacts
 
 env:
   TARGET_OWNER: HelmiTrabelsi
@@ -58,15 +59,23 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ env.TARGET_OWNER }}
           repositories: ${{ env.TARGET_REPO }}
-      - name: Skip findings already handled (an open PR or issue names their fingerprint)
+      - name: Skip findings already handled (an open PR or issue, or judged not code lately)
         id: new
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          AGENT_TOKEN: ${{ github.token }}
         run: |
           repo="$TARGET_OWNER/$TARGET_REPO"
+          # Judged not a code bug in the last 28 days: a not-code-<fingerprint> artifact, unexpired
+          quiet=$(GH_TOKEN="$AGENT_TOKEN" gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | .name | select(startswith("not-code-")) | ltrimstr("not-code-")')
           # Fingerprints are hex (no spaces): safe to loop over, unlike the findings' text
           handled='[]'
           for fp in $(jq -r '.[].fingerprint' findings.json); do
+            if grep -qx "$fp" <<< "$quiet"; then
+              echo "$fp: judged not a code bug lately, skipped"
+              handled=$(jq -c --arg f "$fp" '. + [$f]' <<< "$handled"); continue
+            fi
             open=$(gh search issues "poap-agent:$fp" --repo "$repo" --state open --json number --jq length)
             if [ "$open" != "0" ]; then handled=$(jq -c --arg f "$fp" '. + [$f]' <<< "$handled"); fi
           done
@@ -181,6 +190,7 @@ jobs:
             if [ "$(tr -d '[:space:]' < .agent/VERDICT 2>/dev/null)" = "code" ]; then
               echo "kind=issue" >> "$GITHUB_OUTPUT"
             else
+              [ "$(tr -d '[:space:]' < .agent/VERDICT 2>/dev/null)" = "not-code" ] && echo "remember=true" >> "$GITHUB_OUTPUT"
               echo "::notice::Not a code bug (verdict: $(cat .agent/VERDICT 2>/dev/null || echo none)): no issue"
               cat .agent/REPORT.md 2>/dev/null || true
               echo "kind=none" >> "$GITHUB_OUTPUT"
@@ -193,6 +203,16 @@ jobs:
             echo "kind=issue" >> "$GITHUB_OUTPUT"; exit 0
           fi
           echo "kind=pr" >> "$GITHUB_OUTPUT"
+
+      # The model's verdict, not a missing one (no credential): skipped for 28 days, report kept
+      - name: Remember it is not a code bug
+        if: steps.change.outputs.remember == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: not-code-${{ matrix.finding.fingerprint }}
+          path: target/.agent/REPORT.md
+          retention-days: 28
+          include-hidden-files: true # .agent/ is a hidden folder
 
       - name: Open the pull request or the issue
         if: steps.change.outputs.kind != 'none'

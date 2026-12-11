@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { entries, findings, normalize, sanitize } from "./collect.mjs";
+import {
+  entries,
+  fetchAll,
+  findings,
+  isNoise,
+  normalize,
+  sanitize,
+} from "./collect.mjs";
 
 const loki = {
   data: {
@@ -79,4 +86,73 @@ test("sanitizes what reaches the model: no control characters, bounded size", ()
   assert.equal(sanitize("ok\u0007\u001b[31m red", 100), "ok[31m red");
   assert.equal(sanitize("x".repeat(10), 4), "xxxx…[truncated]");
   assert.equal(sanitize(undefined, 10), null);
+});
+
+/** A fake Loki holding one line per nanosecond: like Loki, newest first, `limit` max. */
+function fakeLoki(limit) {
+  const calls = [];
+  const fetchPage = async (start, end) => {
+    calls.push([start, end]);
+    const values = [];
+    for (
+      let ns = end - 1n;
+      ns >= start && ns >= 0n && values.length < limit;
+      ns--
+    ) {
+      values.push([String(ns), `boom ${ns}`]);
+    }
+    return {
+      data: { result: [{ stream: { service_name: "poap-api" }, values }] },
+    };
+  };
+  return { fetchPage, calls };
+}
+
+test("reads the whole window, page after page, without repeating a line", async () => {
+  const loki = fakeLoki(5);
+  const { entries: all, truncated } = await fetchAll(
+    loki.fetchPage,
+    0n,
+    12n,
+    5,
+    1000,
+  );
+  assert.equal(truncated, false);
+  assert.equal(all.length, 12);
+  assert.equal(new Set(all.map((e) => e.ns)).size, 12);
+  assert.deepEqual(loki.calls, [
+    [0n, 12n],
+    [0n, 7n],
+    [0n, 2n],
+  ]);
+});
+
+test("stops at maxLines and says the count is incomplete", async () => {
+  const loki = fakeLoki(5);
+  const { entries: all, truncated } = await fetchAll(
+    loki.fetchPage,
+    0n,
+    100n,
+    5,
+    10,
+  );
+  assert.equal(truncated, true);
+  assert.equal(all.length, 10);
+});
+
+test("treats outages, timeouts and health checks as noise, not code bugs", () => {
+  const entry = (line, err_type) => ({
+    line,
+    labels: {},
+    metadata: { err_type },
+  });
+  assert.equal(isNoise(entry("connect ECONNREFUSED 10.0.0.4:5432")), true);
+  assert.equal(isNoise(entry("GET /health check failed: 503")), true);
+  assert.equal(isNoise(entry("upstream answered 502 Bad Gateway")), true);
+  assert.equal(isNoise(entry("request failed", "ConnectTimeoutError")), true);
+  assert.equal(isNoise(entry('column "trace_parent" does not exist')), false);
+  assert.equal(
+    isNoise(entry("Cannot read properties of undefined", "TypeError")),
+    false,
+  );
 });

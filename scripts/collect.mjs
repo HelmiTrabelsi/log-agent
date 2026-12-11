@@ -4,12 +4,26 @@
 //   node scripts/collect.mjs > findings.json
 //
 // Env: LOKI_URL (https://logs-prod-XXX.grafana.net), LOKI_USER (the Loki instance id),
-// GRAFANA_READ_TOKEN (logs:read only), WINDOW_HOURS (default 6), MAX_FINDINGS (default 3).
+// GRAFANA_READ_TOKEN (logs:read only), WINDOW_HOURS (default 6), MAX_FINDINGS (default 3),
+// MAX_LINES (default 100000: error lines read, in pages of 5000, before it stops and warns).
+// Errors that are never a code bug (network, outage, health check: see NOISE) are counted and
+// dropped, so no model runs on them.
 // The log text is untrusted (it can carry user input): it is sanitized and truncated here, and
 // the agent's prompt treats it as data.
 import { createHash } from "node:crypto";
 
 const QUERY = '{service_name=~"poap-.*"} | detected_level = "error"';
+
+/** Infrastructure, not code: a service down or unreachable, a timeout, a failed health check. */
+export const NOISE =
+  /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|socket hang up|ConnectTimeoutError|HeadersTimeoutError|Bad Gateway|Service Unavailable|Gateway Timeout|health ?check/i;
+
+/** True when the entry's message or error type is infrastructure noise. */
+export function isNoise(entry) {
+  return NOISE.test(
+    `${entry.line} ${field(entry, "err_type", "err.type") ?? ""}`,
+  );
+}
 
 /** Same error, whatever ids or numbers its message carries. */
 export function normalize(message) {
@@ -46,6 +60,7 @@ export function entries(response) {
   for (const stream of response?.data?.result ?? []) {
     for (const [ns, line, extra] of stream.values ?? []) {
       out.push({
+        ns,
         time: new Date(Number(BigInt(ns) / 1_000_000n)).toISOString(),
         line,
         labels: stream.stream ?? {},
@@ -93,6 +108,29 @@ export function findings(list, max) {
   return [...groups.values()].sort((a, b) => b.count - a.count).slice(0, max);
 }
 
+/**
+ * Every entry in [start, end), newest first: Loki returns at most `pageSize` per query, so each
+ * page ends where the previous one's oldest entry was. `fetchPage(start, end)` returns Loki JSON.
+ */
+export async function fetchAll(fetchPage, start, end, pageSize, maxLines) {
+  const all = [];
+  while (all.length < maxLines) {
+    const page = entries(await fetchPage(start, end));
+    all.push(...page);
+    if (page.length < pageSize) return { entries: all, truncated: false };
+    // shortcut: Loki's end is exclusive, so lines sharing the page's oldest nanosecond but cut off
+    // by the limit are skipped; harmless for counts, revisit only if lines are logged in bursts
+    // with identical timestamps.
+    const oldest = page.reduce(
+      (min, e) => (BigInt(e.ns) < min ? BigInt(e.ns) : min),
+      end,
+    );
+    if (oldest <= start) return { entries: all, truncated: false };
+    end = oldest;
+  }
+  return { entries: all, truncated: true };
+}
+
 async function main() {
   const { LOKI_URL, LOKI_USER, GRAFANA_READ_TOKEN } = process.env;
   if (!LOKI_URL || !LOKI_USER || !GRAFANA_READ_TOKEN) {
@@ -101,29 +139,42 @@ async function main() {
   const hours = Number(process.env.WINDOW_HOURS ?? 6);
   const end = BigInt(Date.now()) * 1_000_000n;
   const start = end - BigInt(hours * 3600) * 1_000_000_000n;
-  const url = new URL("/loki/api/v1/query_range", LOKI_URL);
-  url.search = new URLSearchParams({
-    query: QUERY,
-    start: start.toString(),
-    end: end.toString(),
-    limit: "2000",
-    direction: "backward",
-  }).toString();
-  const res = await fetch(url, {
-    headers: {
-      authorization: `Basic ${Buffer.from(`${LOKI_USER}:${GRAFANA_READ_TOKEN}`).toString("base64")}`,
-      // Structured metadata (event, err_type, trace_id…) apart from the stream labels
-      "X-Loki-Response-Encoding-Flags": "categorize-labels",
-    },
-  });
-  if (!res.ok)
-    throw new Error(
-      `Loki answered ${res.status}: ${(await res.text()).slice(0, 300)}`,
+  const pageSize = 5000; // Loki's default max_entries_limit_per_query
+  const maxLines = Number(process.env.MAX_LINES ?? 100000);
+  const fetchPage = async (from, to) => {
+    const url = new URL("/loki/api/v1/query_range", LOKI_URL);
+    url.search = new URLSearchParams({
+      query: QUERY,
+      start: from.toString(),
+      end: to.toString(),
+      limit: String(pageSize),
+      direction: "backward",
+    }).toString();
+    const res = await fetch(url, {
+      headers: {
+        authorization: `Basic ${Buffer.from(`${LOKI_USER}:${GRAFANA_READ_TOKEN}`).toString("base64")}`,
+        // Structured metadata (event, err_type, trace_id…) apart from the stream labels
+        "X-Loki-Response-Encoding-Flags": "categorize-labels",
+      },
+    });
+    if (!res.ok)
+      throw new Error(
+        `Loki answered ${res.status}: ${(await res.text()).slice(0, 300)}`,
+      );
+    return res.json();
+  };
+  const all = await fetchAll(fetchPage, start, end, pageSize, maxLines);
+  console.error(`${all.entries.length} error lines in the last ${hours}h`);
+  if (all.truncated) {
+    console.error(
+      `::warning::Stopped at MAX_LINES=${maxLines}: older errors are not counted`,
     );
-  const result = findings(
-    entries(await res.json()),
-    Number(process.env.MAX_FINDINGS ?? 3),
+  }
+  const real = all.entries.filter((e) => !isNoise(e));
+  console.error(
+    `${all.entries.length - real.length} of them infrastructure noise, skipped`,
   );
+  const result = findings(real, Number(process.env.MAX_FINDINGS ?? 3));
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 

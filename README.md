@@ -35,7 +35,11 @@ weekly / manual ─► collect: Loki errors, grouped, minus those with an open P
   its own PRs. CI runs on its PRs (unlike PRs opened with the built-in `GITHUB_TOKEN`).
 - **No duplicates.** Each finding has a fingerprint (service, event, error type, message shape),
   written in its PR or issue (`poap-agent:<fingerprint>`): while one is open, the finding is
-  skipped. Closing it lets the agent try again if the error comes back.
+  skipped. Closing it lets the agent try again if the error comes back. A finding the agent
+  judged not a code bug is skipped for 28 days: its report is kept as the run's
+  `not-code-<fingerprint>` artifact.
+- **No model on infrastructure noise.** Connection refused or reset, timeouts, DNS failures,
+  502/503/504 and failed health checks are counted and dropped by `collect.mjs` (`NOISE`).
 - **No cost when quiet.** Without new errors, the run stops before any model call.
 
 ## Set up
@@ -125,14 +129,16 @@ To pause the schedule: `gh workflow disable investigate.yml --repo HelmiTrabelsi
 
 ### Troubleshooting
 
-| Symptom (run log)                              | Cause, fix                                                          |
-| ---------------------------------------------- | ------------------------------------------------------------------- |
-| collect: `Loki answered 401`                   | `LOKI_USER` or `GRAFANA_READ_TOKEN`                                 |
-| collect: `Could not create installation token` | `APP_ID`, `APP_PRIVATE_KEY`, or the App not installed on `poap`     |
-| Claude Code: `Invalid API key`                 | `ANTHROPIC_API_KEY` is wrong: fix it, or use the subscription token |
-| Claude Code: `401 Invalid bearer token`        | the token was copied wrong: [The Claude token](#the-claude-token)   |
-| A PR that only changes generated files         | a build output tracked in git: restore it after the build step      |
-| The same error is not reported again           | its issue or PR is still open                                       |
+| Symptom (run log)                              | Cause, fix                                                           |
+| ---------------------------------------------- | -------------------------------------------------------------------- |
+| collect: `Loki answered 401`                   | `LOKI_USER` or `GRAFANA_READ_TOKEN`                                  |
+| collect: `Could not create installation token` | `APP_ID`, `APP_PRIVATE_KEY`, or the App not installed on `poap`      |
+| Claude Code: `Invalid API key`                 | `ANTHROPIC_API_KEY` is wrong: fix it, or use the subscription token  |
+| Claude Code: `401 Invalid bearer token`        | the token was copied wrong: [The Claude token](#the-claude-token)    |
+| A PR that only changes generated files         | a build output tracked in git: restore it after the build step       |
+| The same error is not reported again           | its issue or PR is still open                                        |
+| collect: `judged not a code bug lately`        | a `not-code-<fp>` artifact (28 days): delete it to investigate again |
+| A real error never reaches the agent           | its message matches `NOISE` in `collect.mjs`: narrow the pattern     |
 
 ## Develop
 
