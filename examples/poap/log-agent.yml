@@ -1,5 +1,5 @@
-# Copy to .github/workflows/poap-agent.yml in the repository the agent should fix (here: POAP).
-name: poap-agent
+# Copy to .github/workflows/log-agent.yml in the repository the agent should fix (here: POAP).
+name: log-agent
 
 on:
   schedule:
@@ -16,7 +16,7 @@ on:
         default: 3
 
 concurrency:
-  group: poap-agent
+  group: log-agent
   cancel-in-progress: false
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   investigate:
-    uses: HelmiTrabelsi/poap-agent/.github/workflows/investigate.yml@v1
+    uses: HelmiTrabelsi/log-agent/.github/workflows/investigate.yml@v1
     with:
       loki_url: ${{ vars.LOKI_URL }}
       loki_user: ${{ vars.LOKI_USER }}

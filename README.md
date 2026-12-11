@@ -1,4 +1,4 @@
-# poap-agent
+# log-agent
 
 A reusable GitHub Actions workflow that reads a repository's production errors in Grafana Cloud
 Loki and, for each new one, lets Claude Code look for the root cause in that repository. A fix
@@ -46,8 +46,8 @@ weekly / manual ─► collect: Loki errors, grouped, minus noise and those alre
 
 ## Add it to a repository
 
-1. **The workflow.** Copy [`examples/poap/poap-agent.yml`](examples/poap/poap-agent.yml) to
-   `.github/workflows/poap-agent.yml` and change its `with:` for the repository:
+1. **The workflow.** Copy [`examples/poap/log-agent.yml`](examples/poap/log-agent.yml) to
+   `.github/workflows/log-agent.yml` and change its `with:` for the repository:
 
    | Input              | Required | Meaning                                                                                   |
    | ------------------ | -------- | ----------------------------------------------------------------------------------------- |
@@ -97,6 +97,21 @@ weekly / manual ─► collect: Loki errors, grouped, minus noise and those alre
    repositories of the same owner, and only after this repository's _Settings → Actions → General
    → Access_ allows it. For any other owner, this repository must be public.
 
+### Pin a version
+
+`@v1` is a tag the maintainer can move, and whatever it points to runs in your repository with
+write access and your Claude credential. To run only code you have read, pin a commit SHA, in
+both places:
+
+```yaml
+uses: HelmiTrabelsi/log-agent/.github/workflows/investigate.yml@<commit-sha> # v1
+with:
+  agent_ref: <commit-sha> # the same SHA: the scripts and prompt that run
+```
+
+To upgrade, read the changes and move both SHAs together: a tool such as Dependabot updates
+only the `uses:` line.
+
 ### The Claude credential
 
 Each repository (or organization) brings its own: a calling workflow only passes its own secrets.
@@ -123,7 +138,7 @@ The `cost` a run prints is Claude Code's estimate at API prices.
 **By hand**, in the calling repository:
 
 ```bash
-gh workflow run poap-agent.yml --repo <owner>/<repo> -f window_hours=72 -f max_findings=2
+gh workflow run log-agent.yml --repo <owner>/<repo> -f window_hours=72 -f max_findings=2
 gh run watch --repo <owner>/<repo>
 ```
 
@@ -178,3 +193,7 @@ and `LOKI_QUERY`, then `node scripts/collect.mjs`.
 Every run is one short collect job (seconds). Each new finding costs one agent run: model usage
 (bounded by `--max-turns 60`) and up to 45 minutes of Actions time. `max_findings` (3) and
 `max-parallel` (2) cap a burst.
+
+## License
+
+[MIT](LICENSE)

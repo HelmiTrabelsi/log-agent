@@ -62,7 +62,7 @@ on:
         type: string
         default: poap-agent
       agent_ref:
-        description: The poap-agent ref whose scripts and prompt run, the same as the @ref you call
+        description: The log-agent ref whose scripts and prompt run, the same as the @ref you call
         type: string
         default: v1
     secrets:
@@ -95,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: HelmiTrabelsi/poap-agent
+          repository: HelmiTrabelsi/log-agent
           ref: ${{ inputs.agent_ref }}
           path: agent
       - uses: actions/setup-node@v6
@@ -151,7 +151,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: HelmiTrabelsi/poap-agent
+          repository: HelmiTrabelsi/log-agent
           ref: ${{ inputs.agent_ref }}
           path: agent
       - uses: actions/create-github-app-token@v2
@@ -295,7 +295,7 @@ jobs:
             echo "Trace: \`${TRACE:-none}\` · Run: $RUN_URL"
             echo "poap-agent:$FP"
           } > ../body.md
-          gh label create "$LABEL" --repo "$repo" --color 5319E7 --description "Opened by poap-agent" 2>/dev/null || true
+          gh label create "$LABEL" --repo "$repo" --color 5319E7 --description "Opened by log-agent" 2>/dev/null || true
           if [ "$KIND" = "issue" ]; then
             gh issue create --repo "$repo" --title "$TITLE" --body-file ../body.md --label "$LABEL"
             exit 0
