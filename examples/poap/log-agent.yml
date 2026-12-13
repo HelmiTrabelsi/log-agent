@@ -32,8 +32,8 @@ jobs:
       loki_url: ${{ vars.LOKI_URL }}
       loki_user: ${{ vars.LOKI_USER }}
       loki_query: '{service_name=~"poap-.*"} | detected_level = "error"'
-      window_hours: ${{ inputs.window_hours || 168 }}
-      max_findings: ${{ inputs.max_findings || 3 }}
+      window_hours: ${{ fromJSON(inputs.window_hours || 168) }}
+      max_findings: ${{ fromJSON(inputs.max_findings || 3) }}
       setup: |
         corepack enable
         curl -fsSL https://foundry.paradigm.xyz | bash
